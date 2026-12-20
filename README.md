@@ -5,6 +5,8 @@
 Платформа сама держит вебхук на Cloudflare Workers, хранит версии сценариев
 в D1 и состояние диалога в D1/KV.
 
+## Возможности
+
 ![Холст конструктора](docs/media/constructor-canvas.png)
 
 ![Инспектор блока «Ввод»](docs/media/inspector-input.png)
