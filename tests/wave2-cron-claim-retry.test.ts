@@ -7,7 +7,7 @@
 // Harness — клон tests/cron-scheduled.test.ts (фейковый D1 с честным
 // хранилищем scheduled_sends, batch СОСЕДНИЙ prepare, §18/19).
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker from '../worker/src/index';
+import worker, { _testOnly } from '../worker/src/index';
 import { encryptToken } from '../worker/src/crypto';
 
 const ENC_KEY = btoa('0123456789abcdef0123456789abcdef');
@@ -230,5 +230,61 @@ describe('F-028: 429 retry_after', () => {
     expect(await r2.text()).toContain('processed 1');
     expect(db.__sends).toHaveLength(0);
     expect(db.__logs.some((l: any) => l.event === 'broadcast.chunk.1')).toBe(true);
+  });
+});
+
+describe('бюджет времени на крон-тик (№4 аудита 23.12)', () => {
+  it('makeTickDeadline: не исчерпан сразу, исчерпывается по истечении бюджета', () => {
+    const now = 1_800_000_000_000;
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const out = _testOnly.makeTickDeadline(25_000);
+      expect(out()).toBe(false);
+      spy.mockReturnValue(now + 24_999);
+      expect(out()).toBe(false);
+      spy.mockReturnValue(now + 25_000);
+      expect(out()).toBe(true);
+      expect(_testOnly.makeTickDeadline(0)()).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('processDue при исчерпанном бюджете не захватывает и не отправляет задачи', async () => {
+    const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const { db, env } = await makeEnv([
+      sendRow(1, { payload_json: JSON.stringify({ text: 'ок', users: [100] }) }),
+      sendRow(2, { payload_json: JSON.stringify({ text: 'ок', users: [100] }) }),
+    ]);
+    const r = await _testOnly.processDue(env, () => true);
+    expect(r).toEqual({ processed: 0, retried: 0, dropped: 0 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    // Ключевое: строки остались НЕ захваченными и доедут следующим тиком.
+    expect(db.__sends).toHaveLength(2);
+    expect(db.__sends.every((s: SendRow) => s.claimed_at == null)).toBe(true);
+  });
+
+  it('бюджет, исчерпанный после первой задачи: первая отправлена, вторая не захвачена', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
+    const { db, env } = await makeEnv([
+      sendRow(1, { send_at: Date.now() - 2000, payload_json: JSON.stringify({ text: 'ок', users: [100] }) }),
+      sendRow(2, { send_at: Date.now() - 1000, payload_json: JSON.stringify({ text: 'ок', users: [100] }) }),
+    ]);
+    let checks = 0;
+    // outOfTime вызывается по разу перед каждой строкой: false для первой, true для второй.
+    const r = await _testOnly.processDue(env, () => ++checks > 1);
+    expect(r.processed).toBe(1);
+    expect(db.__sends.map((s: SendRow) => s.id)).toEqual([2]);
+    expect(db.__sends[0].claimed_at ?? null).toBeNull();
+  });
+
+  it('processSchedules при исчерпанном бюджете не запускает расписания', async () => {
+    const { env } = await makeEnv([]);
+    const spy = vi.spyOn(env.DB, 'prepare');
+    const fired = await _testOnly.processSchedules(env, Date.now(), () => true);
+    expect(fired).toBe(0);
+    // Единственный запрос — список расписаний; запуска/обновления не было.
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });

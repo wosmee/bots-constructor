@@ -38,14 +38,40 @@ function recordingDb() {
 }
 
 describe('backend remediation security helpers', () => {
-  it.each(['http://[::1]/', 'http://[fd00::1]/', 'http://100.64.0.1/', 'http://169.254.169.254/', 'http://foo.internal/', 'http://foo.local/'])(
-    'refuses unsafe scenario URL %s before fetch',
-    async (url) => {
-      const fetchMock = vi.fn();
-      await expect(_testOnly.safeFetch(url, {}, { HTTP_ALLOWED_HOSTS: '' } as any, fetchMock)).rejects.toThrow('адрес недоступен');
-      expect(fetchMock).not.toHaveBeenCalled();
-    }
-  );
+  it.each([
+    'http://[::1]/', 'http://[fd00::1]/', 'http://100.64.0.1/', 'http://169.254.169.254/',
+    'http://foo.internal/', 'http://foo.local/', 'http://2130706433/', 'http://0x7f000001/',
+    'http://0177.0.0.1/', 'http://user:pass@example.com/',
+  ])('refuses unsafe scenario URL %s before fetch', async (url) => {
+    const fetchMock = vi.fn();
+    await expect(_testOnly.safeFetch(url, {}, { HTTP_ALLOWED_HOSTS: '' } as any, fetchMock)).rejects.toThrow('адрес недоступен');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-standard ports before fetch', async () => {
+    const fetchMock = vi.fn();
+    await expect(_testOnly.safeFetch('http://example.com:6379/', {}, { HTTP_ALLOWED_HOSTS: '' } as any, fetchMock))
+      .rejects.toThrow('разрешены только порты 80 и 443');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('enforces HTTP_ALLOWED_HOSTS on every redirect hop', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(null, { status: 302, headers: { location: 'https://api.yookassa.ru/v3/payments' } })
+    );
+    await expect(_testOnly.safeFetch('https://example.com/', {}, { HTTP_ALLOWED_HOSTS: 'example.com' } as any, fetchMock))
+      .rejects.toThrow('хост не в белом списке');
+    expect(fetchMock).toHaveBeenCalledTimes(1); // второй хоп не скачан
+  });
+
+  it('blocks redirect to a private host', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } })
+    );
+    await expect(_testOnly.safeFetch('https://example.com/', {}, { HTTP_ALLOWED_HOSTS: '' } as any, fetchMock))
+      .rejects.toThrow('адрес недоступен');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 
   it('neutralizes formula-looking CSV headers and values before CSV quoting', () => {
     const csv = _testOnly.toCsv(['=header'], [['=1+1', '@SUM(1)', '+1', '-1', '\tfoo', '\rbar']]);

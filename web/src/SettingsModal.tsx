@@ -184,7 +184,7 @@ function SecuritySection({ onAuthReset, onAccountDeleted }: { onAuthReset?: () =
         />
         <button
           className="primary"
-          disabled={busy || !oldPassword || newPassword.length < 6}
+          disabled={busy || !oldPassword || newPassword.length < 10 || newPassword.length > 256}
           onClick={() => void changePassword()}
         >
           {busy ? t('auth.busy') : t('settings.password.submit')}

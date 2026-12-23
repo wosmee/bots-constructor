@@ -57,3 +57,5 @@ docs/UX_AUDIT_HANDOFF.md
 # Публичный шаблон — wrangler.example.toml (скопировать в wrangler.toml).
 worker/wrangler.toml
 
+# Локальные SQL-дампы бэкапа D1 (tools/backup-d1.mjs)
+backups/

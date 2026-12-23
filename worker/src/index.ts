@@ -433,25 +433,63 @@ const RL_WINDOW_SEC = 600;
 const RL_MAX = 10; // неудачных попыток за окно
 const RL_SLOWDOWN_AFTER = 4; // после стольки неудач добавляем паузу перед ответом
 
+// In-memory fallback счётчики на случай деградации/отсутствия KV (F-012).
+// Раньше при ошибке KV ВСЕ лимиты становились fail-open — антибрут и
+// минутные квоты исчезали именно в момент атаки/инцидента. Изолят Workers
+// живёт считанные минуты и обслуживает тысячи запросов, но этого хватает,
+// чтобы перебор паролей не стал свободным: счётчик продолжает работать
+// в пределах изолята. Это best-effort per-isolate, НЕ строгая распределённая
+// гарантия (при Several изолятах предел умножается на их число) — честно
+// документировано вместо прежнего полного fail-open.
+const MEM_RL_MAX = 2000;
+const memCounters = new Map<string, { n: number; exp: number }>();
+
+function memGet(key: string): number {
+  const e = memCounters.get(key);
+  if (!e) return 0;
+  if (e.exp < Date.now()) {
+    memCounters.delete(key);
+    return 0;
+  }
+  return e.n;
+}
+
+function memSet(key: string, n: number, ttlSec: number): void {
+  if (memCounters.size >= MEM_RL_MAX) {
+    const now = Date.now();
+    for (const [k, v] of memCounters) if (v.exp < now) memCounters.delete(k);
+    if (memCounters.size >= MEM_RL_MAX) memCounters.delete(memCounters.keys().next().value!);
+  }
+  memCounters.set(key, { n, exp: Date.now() + ttlSec * 1000 });
+}
+
+function memDel(key: string): void {
+  memCounters.delete(key);
+}
+
 async function failCount(env: Env, key: string): Promise<number> {
-  if (!env.KV) return 0;
+  const fullKey = `rl:${key}`;
+  if (!env.KV) return memGet(fullKey);
   try {
-    const n = Number(await env.KV.get(`rl:${key}`));
+    const n = Number(await env.KV.get(fullKey));
     return Number.isFinite(n) ? n : 0;
   } catch {
-    return 0;
+    return memGet(fullKey);
   }
 }
 
 async function bumpFail(env: Env, key: string): Promise<number> {
+  const fullKey = `rl:${key}`;
   const n = (await failCount(env, key)) + 1;
+  memSet(fullKey, n, RL_WINDOW_SEC);
   if (env.KV) {
-    await env.KV.put(`rl:${key}`, String(n), { expirationTtl: RL_WINDOW_SEC }).catch(() => {});
+    await env.KV.put(fullKey, String(n), { expirationTtl: RL_WINDOW_SEC }).catch(() => {});
   }
   return n;
 }
 
 async function resetFail(env: Env, key: string): Promise<void> {
+  memDel(`rl:${key}`);
   if (!env.KV) return;
   await env.KV.delete(`rl:${key}`).catch(() => {});
 }
@@ -475,30 +513,41 @@ async function tooManyAttempts(env: Env, key: string): Promise<boolean> {
 
 // F-011: минутный частотный лимит на дорогие пути (simulate/publish). Тот же
 // счётчик KV, что у counterLimited, но окно 60 с и свой порог. Возвращает
-// готовый 429 с Retry-After или null. KV недоступен — не блокируем (fail-open,
-// как у всех счётчиков платформы: доступность важнее строгости, F-012).
+// готовый 429 с Retry-After или null. При деградации KV не уходим в fail-open:
+// счётчик продолжает работать в памяти изолята (best-effort, F-012).
 async function minuteLimited(c: any, key: string, max: number): Promise<Response | null> {
-  if (!c.env.KV) return null;
-  try {
-    const minute = Math.floor(Date.now() / 60_000);
-    const k = `rl:${key}:${minute}`;
-    const n = Number(await c.env.KV.get(k));
-    const count = Number.isFinite(n) ? n : 0;
-    if (count >= max) {
-      return new Response(
-        JSON.stringify({ error: 'Слишком частые запросы. Подождите минуту и попробуйте снова.' }),
-        { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '60' } }
-      );
+  const minute = Math.floor(Date.now() / 60_000);
+  const k = `rl:${key}:${minute}`;
+  let count: number;
+  if (!c.env.KV) {
+    count = memGet(k);
+  } else {
+    try {
+      const n = Number(await c.env.KV.get(k));
+      count = Number.isFinite(n) ? n : 0;
+    } catch {
+      count = memGet(k);
     }
+  }
+  memSet(k, count + 1, 120);
+  if (c.env.KV) {
     await c.env.KV.put(k, String(count + 1), { expirationTtl: 120 }).catch(() => {});
-  } catch {
-    /* KV деградировал — пропускаем */
+  }
+  if (count >= max) {
+    return new Response(
+      JSON.stringify({ error: 'Слишком частые запросы. Подождите минуту и попробуйте снова.' }),
+      { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '60' } }
+    );
   }
   return null;
 }
 
+// Доверяем ТОЛЬКО cf-connecting-ip от Cloudflare: x-forwarded-for подделывается
+// клиентом (если запрос пришёл не через доверенный прокси) и давал обход всех
+// IP-лимитов одной подстановкой заголовка. Без заголовка — общий бакет 'unknown',
+// но он не зависит от данных клиента.
 function clientIp(c: any): string {
-  return c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || 'unknown';
+  return c.req.header('cf-connecting-ip') || 'unknown';
 }
 
 // ---------------- identity ----------------
@@ -739,6 +788,7 @@ async function tgCallChecked(token: string, method: string, payload: Record<stri
 // пользователь. Без ограничений это бесплатный прокси внутрь сети Cloudflare
 // и способ подвесить запрос: tgCall таймаут имел, а обычный fetch — нет.
 const HTTP_TIMEOUT_MS = 10_000;
+const HTTP_TOTAL_TIMEOUT_MS = 15_000; // потолок на всю цепочку редиректов, а не на один хоп
 const HTTP_MAX_BYTES = 256 * 1024; // ответа больше четверти мегабайта нам не нужно
 const HTTP_MAX_REDIRECTS = 3;
 
@@ -768,13 +818,24 @@ function isBlockedHost(hostname: string): boolean {
     }
     return isBlockedHost(mapped[1]);
   }
+  // Целочисленные / hex-формы IPv4 (2130706433, 0x7f000001) WHATWG URL
+  // нормализует в dotted-quad, но isBlockedHost зовётся и напрямую (teсты,
+  // будущие вызовы) — разворачиваем и здесь, чтобы не зависеть от парсера.
+  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(h)) {
+    const n = /^0x/i.test(h) ? parseInt(h.slice(2), 16) : Number(h);
+    if (Number.isFinite(n) && n >= 0) {
+      return isBlockedHost(`${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`);
+    }
+  }
   const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  const c = Number(m[3]);
-  const d = Number(m[4]);
-  if ([a, b, c, d].some((n) => n > 255)) return true;
+  // Ведущий ноль в октете = восьмеричная запись в парсерах (0177.0.0.1 = 127.0.0.1).
+  const oct = (s: string) => (s.length > 1 && s.startsWith('0') ? parseInt(s, 8) : Number(s));
+  const a = oct(m[1]);
+  const b = oct(m[2]);
+  const c = oct(m[3]);
+  const d = oct(m[4]);
+  if ([a, b, c, d].some((n) => !Number.isFinite(n) || n > 255)) return true;
   if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 192 && (b === 0 || b === 2 || b === 168)) return true;
@@ -804,15 +865,24 @@ async function safeFetch(rawUrl: string, init: RequestInit, env: Env, fetchImpl:
   } catch {
     throw new Error('некорректный URL');
   }
+  const deadline = Date.now() + HTTP_TOTAL_TIMEOUT_MS;
   for (let hop = 0; ; hop++) {
     if (target.protocol !== 'http:' && target.protocol !== 'https:') throw new Error('разрешены только http и https');
+    // userinfo (https://allowed.host@evil.host) не несёт легитимной нагрузки
+    // в сценариях и путает проверку хоста/белого списка.
+    if (target.username || target.password) throw new Error('адрес недоступен');
+    // Нестандартные порты — вектор доступа к сервисам на публичном IP;
+    // сценариям и вебхукам достаточно 80/443 (Workers-путь тоже стандартный).
+    if (target.port && target.port !== '80' && target.port !== '443') throw new Error('разрешены только порты 80 и 443');
     if (isBlockedHost(target.hostname)) throw new Error('адрес недоступен');
     if (!hostAllowed(target.hostname, env.HTTP_ALLOWED_HOSTS)) throw new Error('хост не в белом списке');
 
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('превышено время ожидания');
     const res = await fetchImpl(target.toString(), {
       ...init,
       redirect: 'manual',
-      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      signal: AbortSignal.timeout(Math.min(HTTP_TIMEOUT_MS, remaining)),
     });
     const isRedirect = res.status >= 300 && res.status < 400;
     const location = res.headers.get('location');
@@ -860,6 +930,15 @@ const LOGIN_RE = /^[a-zA-Z0-9._-]{3,32}$/;
 // остальные резервируем, чтобы никто не занял их и не выдавал себя за сервис.
 const RESERVED_LOGINS = new Set(['admin', 'moderator', 'system', 'support', 'root', 'api']);
 
+// Минимум поднят с 6 до 10 символов (PBKDF2 в Workers ограничен 100k
+// итераций — потолок WebCrypto, поэтому длина пароля остаётся основным
+// рычагом против перебора). Потолок 256 защищает от DoS: PBKDF2 на
+// мегабайтном пароле съедает бюджет CPU изолята на каждый логин.
+// Лимит длины на ВХОДЕ не применяется: существующие аккаунты с паролями
+// 6–9 символов обязаны продолжать входить.
+const MIN_PASSWORD_LEN = 10;
+const MAX_PASSWORD_LEN = 256;
+
 app.post('/api/auth/register', async (c) => {
   const ip = clientIp(c);
   if (await tooManyAttempts(c.env, `reg:${ip}`)) {
@@ -876,9 +955,9 @@ app.post('/api/auth/register', async (c) => {
     await bumpFail(c.env, `reg:${ip}`);
     return json({ error: 'этот логин зарезервирован' }, 400);
   }
-  if (password.length < 6) {
+  if (password.length < MIN_PASSWORD_LEN || password.length > MAX_PASSWORD_LEN) {
     await bumpFail(c.env, `reg:${ip}`);
-    return json({ error: 'пароль короче 6 символов' }, 400);
+    return json({ error: `пароль: от ${MIN_PASSWORD_LEN} до ${MAX_PASSWORD_LEN} символов` }, 400);
   }
 
   const existing = await getAccountByLogin(c.env.DB, login);
@@ -918,6 +997,13 @@ app.post('/api/auth/login', async (c) => {
   const ipBlocked = await tooManyAttempts(c.env, ipKey);
   const accBlocked = await tooManyAttempts(c.env, accKey);
 
+  // Отсекаем патологически длинный пароль до PBKDF2: иначе один запрос
+  // с мегабайтным телом сжигал бы CPU изолята даже на несуществующем логине.
+  if ((body?.password || '').length > MAX_PASSWORD_LEN) {
+    await bumpFail(c.env, ipKey);
+    await bumpFail(c.env, accKey);
+    return json({ error: 'Пароль не верный', code: 'wrong_password' }, 401);
+  }
   const acc = await getAccountByLogin(c.env.DB, login);
   // Короткое замыкание сохранено намеренно: если аккаунта нет, пароль НЕ
   // проверяется вообще (никакого PBKDF2-вызова) — нечего сравнивать.
@@ -1003,7 +1089,8 @@ app.post('/api/auth/password', async (c) => {
   const body = await c.req.json<{ oldPassword?: string; newPassword?: string }>().catch(() => null);
   const oldPassword = body?.oldPassword || '';
   const newPassword = body?.newPassword || '';
-  if (newPassword.length < 6) return json({ error: 'пароль короче 6 символов' }, 400);
+  if (newPassword.length < MIN_PASSWORD_LEN || newPassword.length > MAX_PASSWORD_LEN)
+    return json({ error: `пароль: от ${MIN_PASSWORD_LEN} до ${MAX_PASSWORD_LEN} символов` }, 400);
 
   const acc = await getAccountByLogin(c.env.DB, id.user!.login);
   if (!acc) return json({ error: 'аккаунт не найден' }, 404);
@@ -1382,17 +1469,24 @@ const COUNTER_WINDOW_SEC = 3600;
 
 async function counterLimited(c: any, kind: string): Promise<Response | null> {
   const key = `ctr:${kind}:${clientIp(c)}`;
-  if (!c.env.KV) return null;
-  try {
-    const n = Number((await c.env.KV.get(`rl:${key}`)) ?? 0);
-    if (Number.isFinite(n) && n >= COUNTER_MAX) {
-      return json({ error: 'слишком много запросов. Подождите' }, 429);
+  const fullKey = `rl:${key}`;
+  let count: number;
+  if (!c.env.KV) {
+    count = memGet(fullKey);
+  } else {
+    try {
+      const n = Number((await c.env.KV.get(fullKey)) ?? 0);
+      count = Number.isFinite(n) ? n : 0;
+    } catch {
+      count = memGet(fullKey);
     }
-    await c.env.KV.put(`rl:${key}`, String((Number.isFinite(n) ? n : 0) + 1), {
-      expirationTtl: COUNTER_WINDOW_SEC,
-    });
-  } catch {
-    /* KV недоступен — не блокируем счётчик */
+  }
+  memSet(fullKey, count + 1, COUNTER_WINDOW_SEC);
+  if (c.env.KV) {
+    await c.env.KV.put(fullKey, String(count + 1), { expirationTtl: COUNTER_WINDOW_SEC }).catch(() => {});
+  }
+  if (count >= COUNTER_MAX) {
+    return json({ error: 'слишком много запросов. Подождите' }, 429);
   }
   return null;
 }
@@ -7052,6 +7146,18 @@ async function sendBroadcast(
 //     и только после MAX_ATTEMPTS выбрасываем задачу.
 const MAX_ATTEMPTS = 5;
 
+// Бюджет времени на ОДИН крон-тик (processSchedules + processDue вместе).
+// Workers ограничивает CPU/время scheduled-обработчика; если тик оборвётся посередине
+// после claimScheduledSend, строка прячется на SCHEDULED_CLAIM_STALE_MS (10 мин)
+// и радио безвредно откладывается. Проверка идёт ДО захвата: неподхваченные
+// строки остаются в due и доезжают следующим тиком без потерь.
+const CRON_TICK_BUDGET_MS = 25_000;
+
+function makeTickDeadline(budgetMs = CRON_TICK_BUDGET_MS): () => boolean {
+  const end = Date.now() + budgetMs;
+  return () => Date.now() >= end;
+}
+
 function retryDelayMs(attempt: number): number {
   // 1 мин → 2 → 4 → 8 (крон тикает раз в минуту, поэтому минимум — минута)
   return Math.min(8 * 60_000, 60_000 * 2 ** Math.max(0, attempt - 1));
@@ -7073,10 +7179,14 @@ const BROADCAST_PARALLEL = 8;
 // дублирует отправку: markScheduleRun атомарна (WHERE last_run_at < ?) —
 // победитель ровно один. Блок, пропавший из опубликованной сборки или
 // замороженный автором, глушится (enabled = 0) с логом — без error-loop.
-async function processSchedules(env: Env, nowMs: number): Promise<number> {
+async function processSchedules(env: Env, nowMs: number, outOfTime: () => boolean = () => false): Promise<number> {
   const rows = await listEnabledSchedules(env.DB).catch(() => [] as BotScheduleRow[]);
   let fired = 0;
   for (const row of rows) {
+    if (outOfTime()) {
+      console.warn(`[cron] processSchedules: бюджет тика исчерпан, остаток ${rows.length - fired} расписаний доедет следующим тиком`);
+      break;
+    }
     try {
       if (!isScheduleDue(row, nowMs)) continue;
       const bot = await getBot(env.DB, row.bot_id);
@@ -7157,13 +7267,22 @@ async function processSchedules(env: Env, nowMs: number): Promise<number> {
   return fired;
 }
 
-async function processDue(env: Env): Promise<{ processed: number; retried: number; dropped: number }> {
+async function processDue(
+  env: Env,
+  outOfTime: () => boolean = () => false
+): Promise<{ processed: number; retried: number; dropped: number }> {
   const due = await dueScheduled(env.DB, Date.now());
   let processed = 0;
   let retried = 0;
   let dropped = 0;
 
   for (const row of due) {
+    // Проверяем бюджет ДО захвата: незахваченная строка не помечается claimed_at
+    // и спокойно доедет следующим тиком (в отличие от обрыва посередине).
+    if (outOfTime()) {
+      console.warn(`[cron] processDue: бюджет тика исчерпан, остаток доедет следующим тиком`);
+      break;
+    }
     // F-013: атомарный захват ДО обработки. Два тика крона (или два изолята)
     // выбирают одни и те же due-строки; claimScheduledSend отдаёт задачу ровно
     // одному — проигравший пропускает её молча (не processed, не retry).
@@ -7507,13 +7626,14 @@ export default {
     // Расписания (§4) считаем ДО processDue: пачки schedule_run, поставленные
     // этим тиком (send_at = now), разгребутся здесь же, без лишней минуты ожидания.
     const nowMs = event?.scheduledTime ? new Date(event.scheduledTime).getTime() : Date.now();
+    const outOfTime = makeTickDeadline();
     let schedules = 0;
     try {
-      schedules = await processSchedules(env, nowMs);
+      schedules = await processSchedules(env, nowMs, outOfTime);
     } catch {
       /* сбой расписаний не должен рвать обработку очереди */
     }
-    const r = await processDue(env);
+    const r = await processDue(env, outOfTime);
     // Логи растут бесконечно и тормозят аналитику — чистим раз в сутки
     // (окно 30 дней), best-effort.
     let cleaned = 0;
@@ -7531,4 +7651,4 @@ export default {
   },
 };
 
-export const _testOnly = { aiComplete, isBlockedHost, safeFetch, toCsv, markSkillLevelChosen, simulateScenario, randomWebhookToken, generateUniqueWebhookToken, normalizeLoginParam, isLogsCleanupTick, processSchedules, makeBroadcastOps, processDue };
+export const _testOnly = { aiComplete, isBlockedHost, safeFetch, toCsv, markSkillLevelChosen, simulateScenario, randomWebhookToken, generateUniqueWebhookToken, normalizeLoginParam, isLogsCleanupTick, processSchedules, makeBroadcastOps, processDue, makeTickDeadline };

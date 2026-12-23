@@ -349,7 +349,7 @@ describe('POST /p/:token', () => {
     const fetches: string[] = [];
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (url: any, init: any) => {
+      vi.fn(async (url: any, _init: any) => {
         fetches.push(String(url));
         if (String(url).startsWith('https://api.vk.com/method/')) {
           return new Response(JSON.stringify({ response: 555 }), { status: 200 });

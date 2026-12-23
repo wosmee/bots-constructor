@@ -206,7 +206,10 @@ export default function App() {
   }, [authed, user, settingsLoaded, settings.skill_level_set_at]);
 
   async function submitCredentials() {
-    if (busy || !loginName.trim() || password.length < 6) return;
+    // На входе не ограничиваем длину: существующие аккаунты с паролями 6–9
+    // символов обязаны продолжать входить. На регистрации — новый минимум 10.
+    const minLen = mode === 'register' ? 10 : 1;
+    if (busy || !loginName.trim() || password.length < minLen || password.length > 256) return;
     setBusy(true);
     setErr('');
     try {
@@ -460,7 +463,7 @@ export default function App() {
                 {err && <div className="err">{err}</div>}
                 <button
                   className="primary"
-                  disabled={busy || !loginName || password.length < 6}
+                  disabled={busy || !loginName || password.length < (mode === 'register' ? 10 : 1) || password.length > 256}
                   onClick={submitCredentials}
                 >
                   {busy ? t('auth.busy') : mode === 'login' ? t('auth.submit.login') : t('auth.submit.register')}

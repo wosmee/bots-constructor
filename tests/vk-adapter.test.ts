@@ -47,7 +47,7 @@ describe('F3-402: vkCall error-ветки и upload-цепочки', () => {
   });
 
   it('vkUploadDoc: полная цепочка (upload_url → multipart → docs.save → attachment)', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: any, init: any) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: any, _init: any) => {
       const u = String(url);
       if (u.includes('docs.getMessagesUploadServer')) {
         return new Response(JSON.stringify({ response: { upload_url: 'https://pu.vk.com/upload' } }), { status: 200 });

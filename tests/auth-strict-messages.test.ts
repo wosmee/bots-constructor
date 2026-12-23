@@ -173,14 +173,14 @@ describe('POST /api/auth/login — различимые сообщения', () 
 describe('POST /api/auth/register — без изменений', () => {
   it('занятый логин → 409 «Логин занят»', async () => {
     const { env } = makeEnv();
-    const res = await call(env, 'POST', '/api/auth/register', {}, { login: 'ivan', password: 'secret123' });
+    const res = await call(env, 'POST', '/api/auth/register', {}, { login: 'ivan', password: 'secret12345' });
     expect(res.status).toBe(409);
     expect((await res.json()).error).toBe('Логин занят');
   });
 
   it('зарезервированный логин → 400 «этот логин зарезервирован»', async () => {
     const { env } = makeEnv();
-    const res = await call(env, 'POST', '/api/auth/register', {}, { login: 'admin', password: 'secret123' });
+    const res = await call(env, 'POST', '/api/auth/register', {}, { login: 'admin', password: 'secret12345' });
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe('этот логин зарезервирован');
   });
