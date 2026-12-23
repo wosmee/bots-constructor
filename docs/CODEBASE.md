@@ -720,19 +720,25 @@ admin-key 1, PUBLIC 17, token/secret 2, deprecated-410 1, cron 1. Хелперы
   publish-version) обязан содержать оба.
 - **CSS import order**: react-flow первым, свои вторым.
 
-## Доступ к *.pages.dev из РФ
+## Адреса прода (после отказа от dpdns)
+
+Исторически фронт и API жили на кастомных доменах зоны `botlab.dpdns.org`.
+23.12.2026 Cloudflare заблокировал зону `dpdns.org` целиком по ToS
+(`403 Website Access Blocked` и на фронте, и на API, у всех посетителей).
+Кастомные домены сняты, всё вернулось на дефолтные адреса Cloudflare:
+
+- фронт — `https://bots-constructor-web.pages.dev` (Pages-проект);
+- API — `https://bots-constructor.vinogradovilya4060.workers.dev`
+  (он же `PAY_WEBHOOK_BASE` для публичных платёжных вебхуков `/p/:token`);
+- `VITE_API_BASE` в `web/.env.production`, CSP `connect-src` в
+  `web/public/_headers` и preconnect в `web/index.html` указывают на этот
+  `*.workers.dev`; CORS-allowlist воркера (`PROD_ORIGINS`) содержит только
+  `https://bots-constructor-web.pages.dev` (+ preview-паттерны + localhost).
 
 `pages.dev` троттлит РКН по SNI — с некоторых сетей РФ любой `*.pages.dev`
 отдаёт 000 (таймаут TLS), при этом `cloudflare.com`, `1.1.1.1` и
-`*.workers.dev` ходят напрямую. Если фронт живёт на Pages — обзаведись
-кастомным доменом для живых проверок:
-
-- фронт — кастомный домен Pages-проекта (`bots-constructor-web`);
-- API воркера — свой домен через `routes` + `custom_domain = true`
-  в `worker/wrangler.toml` (wrangler сам создаёт DNS-запись при деплое).
-  Значение используется как `PAY_WEBHOOK_BASE` (публичные платёжные вебхуки
-  `/p/:token`). `VITE_API_BASE` в прод-сборке Pages может указывать на
-  `*.workers.dev` (он ходит напрямую).
+`*.workers.dev` ходят напрямую. Поэтому живые проверки API удобнее гонять
+по `*.workers.dev`; превью фронта — только если Pages открывается с текущей сети.
 
 ## Запуск / деплой
 

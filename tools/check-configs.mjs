@@ -26,7 +26,7 @@ if (toml) {
     if (m) ok("worker/wrangler.toml: account_id " + m[1]);
     else fail("worker/wrangler.toml: account_id не найден или не 32-hex");
   }
-  for (const key of ["routes", "[vars]", "[observability]", "[triggers]"]) {
+  for (const key of ["workers_dev", "[vars]", "[observability]", "[triggers]"]) {
     if (!toml.includes(key)) fail("worker/wrangler.toml: нет секции " + key + " (в шаблоне их не было)");
     else ok("worker/wrangler.toml: секция " + key + " на месте");
   }
